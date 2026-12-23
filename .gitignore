@@ -1,0 +1,13 @@
+# SwiftPM and Xcode
+/.build/
+/.swiftpm/
+/DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Local app bundle and debug symbols
+/Odomouse.app/
+/Odomouse.app.dSYM/
+
+# macOS
+.DS_Store

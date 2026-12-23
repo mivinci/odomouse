@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    uses: ./.github/workflows/macos-ci.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packaged app
+        uses: actions/download-artifact@v8
+        with:
+          name: Odomouse-macos.zip
+          path: ${{ runner.temp }}
+          skip-decompress: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/Odomouse-macos.zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "The macOS ZIP contains an ad hoc-signed app."

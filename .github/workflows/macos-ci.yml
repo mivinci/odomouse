@@ -1,0 +1,53 @@
+name: macOS CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package
+    runs-on: macos-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          swift --version
+
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cat Sources/Odomouse/Resources/Version.txt)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            printf 'Expected tag v%s, got %s\n' "$version" "$GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Package Odomouse
+        run: |
+          ./build-app.sh
+          ditto -c -k --sequesterRsrc --keepParent Odomouse.app "$RUNNER_TEMP/Odomouse-macos.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/Odomouse-macos.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
