@@ -40,6 +40,8 @@ swift test
 
 发版时更新 [Version.txt](Sources/Odomouse/Resources/Version.txt)。`26.1223.1` 表示 2026 年 12 月 23 日第 1 版。同一天的下一版递增末位，换日从 `1` 开始。
 
+推送与版本号对应的 Git 标签，例如 `v26.1223.1`。GitHub Actions 会跑测试、打包，并将 `Odomouse-macos.zip` 上传到该版本的 GitHub Release。
+
 ## 许可证
 
 Odomouse 采用 [MIT 许可证](LICENSE)。
