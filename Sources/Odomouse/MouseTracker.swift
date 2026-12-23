@@ -5,6 +5,12 @@ import Odometer
 final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
     enum State { case recording, paused, unavailable }
 
+    private struct MouseDown: Equatable {
+        let type: NSEvent.EventType
+        let number: Int
+        let timestamp: TimeInterval
+    }
+
     private var panel: DashboardPanel?
     @Published private(set) var state = State.paused {
         didSet { panel?.updateIcon(state) }
@@ -13,6 +19,8 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
     private lazy var stats = snapshot
     private var path = CursorPath(displays: [])
     private var monitors: [Any] = []
+    private var clickTap: CFMachPort?
+    private var recentMouseDowns: [MouseDown] = []
     private var refreshPending = false
     private var savePending = false
 
@@ -40,11 +48,13 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func start() {
         refreshDisplays()
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged,
-                                           .otherMouseDragged, .leftMouseDown, .rightMouseDown]
+        clickTap = makeClickTap()
+        var mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        if clickTap == nil { mask.formUnion([.leftMouseDown, .rightMouseDown]) }
         guard let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] in
             self?.record($0)
         }) else {
+            stopClickTap()
             state = .unavailable
             return
         }
@@ -60,11 +70,57 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func stop() {
         state = .paused
+        stopClickTap()
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
+        recentMouseDowns.removeAll()
         path.reset()
         snapshot = stats
         save()
+    }
+
+    private func makeClickTap() -> CFMachPort? {
+        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.rightMouseDown.rawValue)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        // Observe presses before AppKit routes menu-bar events through its monitors.
+        for location: CGEventTapLocation in [.cghidEventTap, .cgSessionEventTap] {
+            guard let tap = CGEvent.tapCreate(tap: location, place: .headInsertEventTap,
+                                              options: .listenOnly, eventsOfInterest: mask,
+                                              callback: { _, type, event, context in
+                if let context {
+                    let tracker = Unmanaged<MouseTracker>.fromOpaque(context).takeUnretainedValue()
+                    MainActor.assumeIsolated { tracker.recordClick(type) }
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: context) else { continue }
+
+            guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+                CFMachPortInvalidate(tap)
+                continue
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            return tap
+        }
+        return nil
+    }
+
+    private func stopClickTap() {
+        if let clickTap { CFMachPortInvalidate(clickTap) }
+        clickTap = nil
+    }
+
+    private func recordClick(_ type: CGEventType) {
+        guard state == .recording else { return }
+        switch type {
+        case .leftMouseDown: stats.click(.left)
+        case .rightMouseDown: stats.click(.right)
+        case .tapDisabledByTimeout:
+            if let clickTap { CGEvent.tapEnable(tap: clickTap, enable: true) }
+            return
+        default:
+            return
+        }
+        scheduleUpdate()
     }
 
     @objc private func refreshDisplays() {
@@ -93,15 +149,24 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
     private func record(_ event: NSEvent) {
         guard state == .recording else { return }
         switch event.type {
-        case .leftMouseDown: stats.click(.left)
-        case .rightMouseDown: stats.click(.right)
+        case .leftMouseDown, .rightMouseDown:
+            guard clickTap == nil else { return }
+            // AppKit fallback when no Quartz tap is available.
+            let mouseDown = MouseDown(type: event.type, number: event.eventNumber, timestamp: event.timestamp)
+            guard !recentMouseDowns.contains(mouseDown) else { return }
+            if recentMouseDowns.count == 32 { recentMouseDowns.removeFirst() }
+            recentMouseDowns.append(mouseDown)
+            stats.click(event.type == .leftMouseDown ? .left : .right)
         default:
             guard let point = event.cgEvent?.location else { return }
             let distance = path.move(to: point)
             guard distance > 0 else { return }
             stats.add(metres: distance)
         }
+        scheduleUpdate()
+    }
 
+    private func scheduleUpdate() {
         // Keep every movement sample, but coalesce UI updates and disk writes independently.
         if !refreshPending {
             refreshPending = true

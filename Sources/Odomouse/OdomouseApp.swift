@@ -93,17 +93,30 @@ final class DashboardPanel: NSPanel {
         }
     }
 
+    private var statusButtonFrame: NSRect? {
+        guard let button = item.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
     @objc private func togglePanel() {
         if isVisible { dismiss(); return }
-        guard let button = item.button, let window = button.window, let screen = window.screen else { return }
-        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        guard let anchor = statusButtonFrame, let screen = item.button?.window?.screen else { return }
         let visible = screen.visibleFrame.insetBy(dx: 6, dy: 0)
         let x = min(max(anchor.midX - frame.width / 2, visible.minX), visible.maxX - frame.width)
         setFrameTopLeftPoint(NSPoint(x: x.rounded(), y: min(anchor.minY, visible.maxY) - 5))
         makeKeyAndOrderFront(nil)
-        outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            self?.dismiss()
+        outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            self?.handleOutsideClick(event)
         }
+    }
+
+    private func handleOutsideClick(_ event: NSEvent) {
+        // The status button's action toggles the panel after mouse-down.
+        if event.type == .leftMouseDown, let anchor = statusButtonFrame,
+           anchor.contains(event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation) {
+            return
+        }
+        dismiss()
     }
 
     override func cancelOperation(_ sender: Any?) { dismiss() }
@@ -119,9 +132,9 @@ private struct Reading {
     let value: String
     let unit: String
 
-    init(_ metres: Double) {
+    init(_ metres: Double, fractionDigits: Int? = nil) {
         let km = metres >= 1000
-        let digits = km ? 3 : metres < 10 ? 2 : 1
+        let digits = fractionDigits ?? (km ? 3 : metres < 10 ? 2 : 1)
         value = (km ? metres / 1000 : metres).formatted(.number.precision(.fractionLength(digits)))
         unit = Localization.text(km ? "km" : "m")
     }
@@ -257,7 +270,7 @@ private struct Dashboard: View {
 
     var body: some View {
         let stats = tracker.snapshot
-        let total = Reading(stats.total)
+        let total = Reading(stats.total, fractionDigits: 2)
         let current = period.interval(containing: stats.day.start)
         let interval = historyDate.map { period.interval(containing: $0) } ?? current
         let counts = stats.counts(in: interval)
@@ -298,8 +311,7 @@ private struct Dashboard: View {
                     .lineLimit(1).minimumScaleFactor(0.75)
                     .frame(width: 156)
                     let reading = Reading(counts.metres)
-                    Text(reading.value)
-                        .contentTransition(.numericText())
+                    animatedNumber(reading.value)
                         .font(.system(size: 42, weight: .bold, design: .rounded))
                         .foregroundStyle(.primary)
                         .lineLimit(1).minimumScaleFactor(0.45).frame(width: 146)
@@ -416,11 +428,19 @@ private struct Dashboard: View {
         }
     }
 
+    private func animatedNumber(_ value: String) -> some View {
+        Text(value)
+            .contentTransition(.numericText())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: value)
+    }
+
     private func metric(_ title: String, value: String, unit: String? = nil) -> some View {
         VStack(spacing: 4) {
             Text(title).font(.callout).foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(value).font(.system(size: 18, weight: .semibold, design: .rounded)).foregroundStyle(.primary)
+                animatedNumber(value)
+                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary)
                 if let unit { Text(unit).font(.caption).foregroundStyle(.secondary) }
             }
             .lineLimit(1).minimumScaleFactor(0.6)
