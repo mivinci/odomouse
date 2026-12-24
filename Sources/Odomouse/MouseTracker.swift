@@ -31,7 +31,7 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
         center.addObserver(self, selector: #selector(refreshDay), name: .NSSystemTimeZoneDidChange, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(save), name: NSWorkspace.willSleepNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(refreshDisplays), name: NSWorkspace.didWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(refreshAfterWake), name: NSWorkspace.didWakeNotification, object: nil)
         start()
         panel = DashboardPanel(tracker: self)
     }
@@ -49,8 +49,8 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
     private func start() {
         refreshDisplays()
         clickTap = makeClickTap()
-        var mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        if clickTap == nil { mask.formUnion([.leftMouseDown, .rightMouseDown]) }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                                           .otherMouseDragged, .leftMouseDown, .rightMouseDown]
         guard let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] in
             self?.record($0)
         }) else {
@@ -109,18 +109,33 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
         clickTap = nil
     }
 
+    private var isClickTapActive: Bool {
+        guard let clickTap else { return false }
+        return CFMachPortIsValid(clickTap) && CGEvent.tapIsEnabled(tap: clickTap)
+    }
+
     private func recordClick(_ type: CGEventType) {
-        guard state == .recording else { return }
+        guard state == .recording, let clickTap else { return }
         switch type {
         case .leftMouseDown: stats.click(.left)
         case .rightMouseDown: stats.click(.right)
         case .tapDisabledByTimeout:
-            if let clickTap { CGEvent.tapEnable(tap: clickTap, enable: true) }
+            if CFMachPortIsValid(clickTap) { CGEvent.tapEnable(tap: clickTap, enable: true) }
+            return
+        case .tapDisabledByUserInput:
+            stopClickTap()
             return
         default:
             return
         }
         scheduleUpdate()
+    }
+
+    @objc private func refreshAfterWake() {
+        refreshDisplays()
+        guard state == .recording, !isClickTapActive else { return }
+        stopClickTap()
+        clickTap = makeClickTap()
     }
 
     @objc private func refreshDisplays() {
@@ -150,8 +165,8 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
         guard state == .recording else { return }
         switch event.type {
         case .leftMouseDown, .rightMouseDown:
-            guard clickTap == nil else { return }
-            // AppKit fallback when no Quartz tap is available.
+            // Keep counting if Quartz is disabled or its port is lost.
+            guard !isClickTapActive else { return }
             let mouseDown = MouseDown(type: event.type, number: event.eventNumber, timestamp: event.timestamp)
             guard !recentMouseDowns.contains(mouseDown) else { return }
             if recentMouseDowns.count == 32 { recentMouseDowns.removeFirst() }
