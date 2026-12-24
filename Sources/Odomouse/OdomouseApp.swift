@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 import Odometer
 
@@ -26,17 +27,17 @@ struct OdomouseApp {
 private let blue = Color(red: 0.15, green: 0.56, blue: 0.97)
 private let green = Color(red: 0.12, green: 0.76, blue: 0.47)
 
-// MenuBarExtra supplies its own backdrop. A borderless window lets the glass draw the only surface.
-final class DashboardPanel: NSPanel {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private var outsideClick: Any?
-    override var canBecomeKey: Bool { true }
+private var panelCornerRadius: CGFloat {
+    if #available(macOS 26.0, *) { return 26 }
+    return 20
+}
 
-    init(tracker: MouseTracker) {
-        let host = NSHostingView(rootView: Dashboard(tracker: tracker))
+// A borderless window lets the glass draw the only surface.
+private extension NSPanel {
+    func installSurface(_ host: NSView) {
         let bounds = NSRect(origin: .zero, size: host.fittingSize)
-        super.init(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: false)
+        let cornerRadius = min(panelCornerRadius, bounds.height / 2)
+        setContentSize(bounds.size)
         isOpaque = false
         backgroundColor = .clear
         hidesOnDeactivate = false
@@ -47,7 +48,6 @@ final class DashboardPanel: NSPanel {
         host.autoresizingMask = [.width, .height]
         if #available(macOS 26.0, *) {
             hasShadow = false
-            let cornerRadius: CGFloat = 26
             let glass = NSGlassEffectView(frame: bounds)
             glass.style = .regular
             glass.cornerRadius = cornerRadius
@@ -69,14 +69,72 @@ final class DashboardPanel: NSPanel {
             backdrop.blendingMode = .behindWindow
             backdrop.state = .active
             backdrop.wantsLayer = true
-            backdrop.layer?.cornerRadius = 20
+            backdrop.layer?.cornerRadius = cornerRadius
             backdrop.layer?.masksToBounds = true
             backdrop.addSubview(host)
             contentView = backdrop
         }
+    }
+}
+
+final class DashboardPanel: NSPanel {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var outsideClick: Any?
+    private var comparison: (panel: NSPanel, host: NSHostingView<ComparisonCard>)?
+    override var canBecomeKey: Bool { true }
+
+    init(tracker: MouseTracker) {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        let dashboard = Dashboard(tracker: tracker) { [weak self] card in
+            self?.presentComparison(card)
+        }
+        installSurface(NSHostingView(rootView: dashboard))
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
         updateIcon(tracker.state)
+    }
+
+    private func presentComparison(_ card: ComparisonCard?) {
+        guard let card, isVisible else {
+            if let comparison {
+                removeChildWindow(comparison.panel)
+                comparison.panel.orderOut(nil)
+                self.comparison = nil
+            }
+            return
+        }
+        if let comparison {
+            comparison.host.rootView = card
+            if comparison.panel.frame.width != card.width {
+                comparison.panel.setContentSize(comparison.host.fittingSize)
+            }
+            return
+        }
+
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: card)
+        panel.installSurface(host)
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        let gap: CGFloat = 6
+        var origin = NSPoint(x: frame.minX, y: frame.minY - gap - panel.frame.height)
+        if let visible = screen?.visibleFrame, origin.y < visible.minY {
+            // On a short display, keep the card beside the dashboard instead of covering it.
+            let left = frame.minX - gap - panel.frame.width
+            origin = NSPoint(x: left >= visible.minX ? left : frame.maxX + gap, y: frame.minY)
+        }
+        panel.setFrameOrigin(origin)
+        comparison = (panel, host)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.14
+            panel.contentView?.layer?.add(fade, forKey: "appear")
+        }
+        addChildWindow(panel, ordered: .above)
     }
 
     func updateIcon(_ state: MouseTracker.State) {
@@ -98,6 +156,12 @@ final class DashboardPanel: NSPanel {
         return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
+    func isStatusButtonEvent(_ event: NSEvent) -> Bool {
+        if let window = item.button?.window, event.window === window { return true }
+        guard let anchor = statusButtonFrame else { return false }
+        return anchor.contains(event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation)
+    }
+
     @objc private func togglePanel() {
         if isVisible { dismiss(); return }
         guard let anchor = statusButtonFrame, let screen = item.button?.window?.screen else { return }
@@ -112,10 +176,7 @@ final class DashboardPanel: NSPanel {
 
     private func handleOutsideClick(_ event: NSEvent) {
         // The status button's action toggles the panel after mouse-down.
-        if event.type == .leftMouseDown, let anchor = statusButtonFrame,
-           anchor.contains(event.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation) {
-            return
-        }
+        if event.type == .leftMouseDown, isStatusButtonEvent(event) { return }
         dismiss()
     }
 
@@ -124,7 +185,45 @@ final class DashboardPanel: NSPanel {
     private func dismiss() {
         if let outsideClick { NSEvent.removeMonitor(outsideClick) }
         outsideClick = nil
+        presentComparison(nil)
         orderOut(nil)
+    }
+}
+
+private struct ComparisonCard: View, Equatable {
+    let comparison: DistanceComparison
+    let summary: String
+    let width: CGFloat
+
+    init(metres: Double, index: Int) {
+        let options = DistanceComparison.options(for: metres)
+        let choice = options[index % options.count]
+        comparison = choice
+        summary = choice.summary(for: metres)
+        // Leave space for both place names throughout the cycle, including sports.
+        if case .walk = options[0] {
+            width = 240
+        } else {
+            width = 210
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: comparison.symbol)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 21)
+            Text(summary)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
+        .frame(width: width, height: 40, alignment: .leading)
+        .accessibilityHidden(true)
     }
 }
 
@@ -253,12 +352,71 @@ private struct PeriodSelector: View {
     }
 }
 
+private struct DashboardActionRow: View {
+    private static let menuFont = Font(NSFont.menuFont(ofSize: 0) as CTFont)
+
+    let title: String
+    var symbol: String? = nil
+    var detail: String? = nil
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let selectionText = Color(nsColor: .selectedMenuItemTextColor)
+        let titleColor = isHovered ? selectionText : Color.primary
+        let detailColor = isHovered ? selectionText : Color.secondary
+
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Group {
+                    if let symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(detailColor)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: 18, height: 16)
+                .accessibilityHidden(true)
+                Text(title)
+                    .font(Self.menuFont)
+                    .foregroundStyle(titleColor)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                if let detail {
+                    Text(detail).font(Self.menuFont).foregroundStyle(detailColor)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .contentShape(.rect(cornerRadius: 7))
+            .background(isHovered ? Color(nsColor: .controlAccentColor) : .clear,
+                        in: .rect(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
 private struct Dashboard: View {
     @ObservedObject var tracker: MouseTracker
+    let presentComparison: (ComparisonCard?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showMore = false
     @State private var showInfo = false
+    @State private var loginItemStatus: SMAppService.Status = .notRegistered
+    @State private var loginItemError: String?
+    @State private var showLoginItemError = false
     @State private var period = Period.day
     @State private var historyDate: Date?
+    @State private var comparisonIndex: Int?
+    @State private var lastComparison: DistanceComparison?
+
+    private var periodAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.24)
+    }
 
     private var status: String {
         switch tracker.state {
@@ -270,7 +428,8 @@ private struct Dashboard: View {
 
     var body: some View {
         let stats = tracker.snapshot
-        let total = Reading(stats.total, fractionDigits: 2)
+        let total = Reading(stats.total, fractionDigits: 3)
+        let card = comparisonIndex.map { ComparisonCard(metres: stats.total, index: $0) }
         let current = period.interval(containing: stats.day.start)
         let interval = historyDate.map { period.interval(containing: $0) } ?? current
         let counts = stats.counts(in: interval)
@@ -283,7 +442,7 @@ private struct Dashboard: View {
             HStack(spacing: 10) {
                 PeriodSelector(selection: period) { option in
                     guard option != period else { return }
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
+                    withAnimation(periodAnimation) {
                         period = option
                         historyDate = nil
                     }
@@ -294,6 +453,7 @@ private struct Dashboard: View {
 
             ZStack {
                 MileageGauge(progress: progress, period: period)
+                    .animation(periodAnimation, value: historyDate)
                 VStack(spacing: 4) {
                     HStack(spacing: 5) {
                         Circle().fill(tracker.state == .recording ? green : Color.orange)
@@ -362,54 +522,132 @@ private struct Dashboard: View {
             VStack(spacing: 12) {
                 Divider()
                 HStack(spacing: 8) {
-                    metric(Localization.text("Total distance"), value: total.value, unit: total.unit)
+                    Button(action: advanceComparison) {
+                        metric(Localization.text("Total distance (\(total.unit))"), value: total.value)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Localization.text("Total distance"))
+                    .accessibilityValue([total.value, total.unit, card?.summary]
+                        .compactMap { $0 }.joined(separator: " "))
+                    .accessibilityHint(Localization.text("Click to change the comparison"))
+                    .onHover(perform: updateComparisonHover)
+                    .onChange(of: card) { card in
+                        if let card { lastComparison = card.comparison }
+                        presentComparison(card)
+                    }
                     metric(Localization.text("Left clicks"), value: counts.leftClicks.formatted())
                         .help(Localization.text("Total left clicks: \(stats.leftClicks.formatted())"))
                     metric(Localization.text("Right clicks"), value: counts.rightClicks.formatted())
                         .help(Localization.text("Total right clicks: \(stats.rightClicks.formatted())"))
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+                if notification.object is DashboardPanel { comparisonIndex = nil }
+            }
         }
         .monospacedDigit()
         .padding(16)
         .frame(width: 320)
         .onAppear { tracker.refreshDay() }
+        .alert(Localization.text("Could not change Launch at Login"), isPresented: $showLoginItemError,
+               presenting: loginItemError) { _ in
+            Button(Localization.text("OK"), role: .cancel) {}
+        } message: { error in
+            Text(error)
+        }
+    }
+
+    private func advanceComparison() {
+        comparisonIndex = DistanceComparison.nextIndex(for: tracker.snapshot.total, after: lastComparison)
+    }
+
+    private func updateComparisonHover(_ hovering: Bool) {
+        if !hovering {
+            comparisonIndex = nil
+        } else if comparisonIndex == nil {
+            advanceComparison()
+        }
     }
 
     @ViewBuilder private var moreMenu: some View {
-        let menu = Menu {
-            Button(action: tracker.toggle) {
-                switch tracker.state {
-                case .recording: Label(Localization.text("Pause recording"), systemImage: "pause.fill")
-                case .paused: Label(Localization.text("Resume recording"), systemImage: "play.fill")
-                case .unavailable: Label(Localization.text("Try again"), systemImage: "arrow.clockwise")
-                }
+        let button = Button {
+            if !showMore {
+                loginItemStatus = SMAppService.mainApp.status
+                showInfo = false
             }
-            Button { showInfo = true } label: {
-                Label(Localization.text("About these statistics"), systemImage: "info.circle")
-            }
-            Divider()
-            Button(Localization.text("Quit Odomouse")) { NSApp.terminate(nil) }.keyboardShortcut("q")
-            if let version = OdomouseApp.version {
-                Divider()
-                Text(Localization.text("Version \(version)"))
-            }
+            showMore.toggle()
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .semibold))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Circle())
         }
-        .menuStyle(.button)
         .buttonStyle(.plain)
-        .menuIndicator(.hidden)
         .frame(width: PeriodSelector.height, height: PeriodSelector.height)
         .contentShape(Circle())
         .accessibilityLabel(Localization.text("More actions"))
         .help(Localization.text("\(status) · More actions"))
-        .popover(isPresented: $showInfo) {
-            let stats = tracker.snapshot
-            VStack(alignment: .leading, spacing: 12) {
+        .popover(isPresented: $showMore, arrowEdge: .top) {
+            if showInfo {
+                statisticsInfo
+            } else {
+                moreActions
+            }
+        }
+
+        if #available(macOS 26.0, *) {
+            button.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            button.background(.regularMaterial, in: Circle())
+        }
+    }
+
+    private var moreActions: some View {
+        let recordingAction = switch tracker.state {
+        case .recording: (Localization.text("Pause recording"), "pause.fill")
+        case .paused: (Localization.text("Resume recording"), "play.fill")
+        case .unavailable: (Localization.text("Try again"), "arrow.clockwise")
+        }
+        let loginItemDetail = switch loginItemStatus {
+        case .enabled: Localization.text("On")
+        case .requiresApproval: Localization.text("Needs Approval")
+        default: Localization.text("Off")
+        }
+
+        return VStack(alignment: .leading, spacing: 0) {
+            DashboardActionRow(title: recordingAction.0, symbol: recordingAction.1, action: tracker.toggle)
+            DashboardActionRow(title: Localization.text("Launch at Login"), symbol: "power.circle", detail: loginItemDetail) {
+                setLaunchAtLogin(loginItemStatus != .enabled)
+            }
+            DashboardActionRow(title: Localization.text("About these statistics"), symbol: "info.circle") {
+                showInfo = true
+            }
+            Divider().padding(.horizontal, 8).padding(.vertical, 3)
+            DashboardActionRow(title: Localization.text("Quit Odomouse"), detail: "⌘Q") {
+                NSApp.terminate(nil)
+            }
+            .keyboardShortcut("q")
+            if let version = OdomouseApp.version {
+                Text(Localization.text("Version \(version)"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 34)
+                    .padding(.vertical, 4)
+            }
+        }
+        .padding(8)
+        .frame(minWidth: 208)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var statisticsInfo: some View {
+        let stats = tracker.snapshot
+        return VStack(alignment: .leading, spacing: 12) {
+            DashboardActionRow(title: Localization.text("Back"), symbol: "chevron.left") {
+                showInfo = false
+            }
+            VStack(alignment: .leading, spacing: 8) {
                 Text(Localization.text("All-time statistics")).font(.headline)
                 Text(Localization.text("Left clicks: \(stats.leftClicks.formatted()) · Right clicks: \(stats.rightClicks.formatted())"))
                 Divider()
@@ -418,13 +656,37 @@ private struct Dashboard: View {
                 Text(Localization.text("Daily click counts are available from when period tracking was added. Older clicks appear in the all-time totals."))
                 Text(Localization.text("Distance is estimated from the cursor path and screen dimensions, including trackpad movement and dragging. Only totals are stored on this Mac."))
             }
-            .lineSpacing(3).frame(width: 240, alignment: .leading).padding()
+            .lineSpacing(3)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 4)
+        }
+        .padding(8)
+        .frame(width: 268)
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        let status = service.status
+        let isRegistered = status == .enabled || status == .requiresApproval
+        var registrationError: Error?
+        do {
+            if enabled && !isRegistered {
+                try service.register()
+            } else if !enabled && isRegistered {
+                try service.unregister()
+            }
+        } catch {
+            registrationError = error
         }
 
-        if #available(macOS 26.0, *) {
-            menu.glassEffect(.regular.interactive(), in: Circle())
-        } else {
-            menu.background(.regularMaterial, in: Circle())
+        loginItemStatus = service.status
+        if enabled && loginItemStatus == .requiresApproval {
+            showMore = false
+            SMAppService.openSystemSettingsLoginItems()
+        } else if let registrationError {
+            showMore = false
+            loginItemError = registrationError.localizedDescription
+            showLoginItemError = true
         }
     }
 
@@ -434,17 +696,18 @@ private struct Dashboard: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: value)
     }
 
-    private func metric(_ title: String, value: String, unit: String? = nil) -> some View {
+    private func metric(_ title: String, value: String) -> some View {
         VStack(spacing: 4) {
-            Text(title).font(.callout).foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                animatedNumber(value)
-                    .font(.system(size: 18, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
-                if let unit { Text(unit).font(.caption).foregroundStyle(.secondary) }
-            }
-            .lineLimit(1).minimumScaleFactor(0.6)
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .minimumScaleFactor(0.85)
+            animatedNumber(value)
+                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                .foregroundStyle(.primary)
+                .minimumScaleFactor(0.6)
         }
+        .lineLimit(1)
         .frame(maxWidth: .infinity)
     }
 }
