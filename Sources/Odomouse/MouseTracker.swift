@@ -60,7 +60,7 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
         }
         monitors.append(global)
         if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            self?.record(event)
+            self?.record(event, fromLocalMonitor: true)
             return event
         }) {
             monitors.append(local)
@@ -161,12 +161,18 @@ final class MouseTracker: NSObject, NSApplicationDelegate, ObservableObject {
         stats.save()
     }
 
-    private func record(_ event: NSEvent) {
+    private func record(_ event: NSEvent, fromLocalMonitor: Bool = false) {
         guard state == .recording else { return }
         switch event.type {
         case .leftMouseDown, .rightMouseDown:
             // Keep counting if Quartz is disabled or its port is lost.
             guard !isClickTapActive else { return }
+            // The menu bar delivers the physical press globally, then AppKit forwards a new local event.
+            if fromLocalMonitor,
+               event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == Int64(ProcessInfo.processInfo.processIdentifier),
+               panel?.isStatusButtonEvent(event) == true {
+                return
+            }
             let mouseDown = MouseDown(type: event.type, number: event.eventNumber, timestamp: event.timestamp)
             guard !recentMouseDowns.contains(mouseDown) else { return }
             if recentMouseDowns.count == 32 { recentMouseDowns.removeFirst() }
